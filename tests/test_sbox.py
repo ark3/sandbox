@@ -586,6 +586,119 @@ def test_explicit_rw_wins_over_ssh_mask(run_sbox, tmp_path):
     assert rw_bind[0] > argv.index("--tmpfs")
 
 
+# --- container engine sockets -----------------------------------------------
+# Docker and Podman sockets are hidden and DOCKER_HOST and CONTAINER_HOST unset,
+# unless --docker is given: creating a container is root on the host.
+
+
+def test_container_sockets_resolve_and_deduplicate(sbox, tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    (runtime / "podman").mkdir(parents=True)
+    docker_sock = runtime / "docker.sock"
+    docker_sock.touch()
+    (runtime / "podman" / "podman.sock").touch()
+    link = tmp_path / "link.sock"
+    link.symlink_to(docker_sock)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{link}")
+    monkeypatch.setenv("CONTAINER_HOST", f"unix://{tmp_path / 'missing.sock'}")
+
+    paths = sbox.container_socket_paths()
+
+    assert paths.count(docker_sock.resolve()) == 1  # the link names it again
+    assert link not in paths
+    assert (runtime / "podman" / "podman.sock").resolve() in paths
+    assert tmp_path / "missing.sock" not in paths
+
+
+def test_container_socket_with_unset_variable_is_skipped(sbox, tmp_path, monkeypatch):
+    # Unexpanded, "$XDG_RUNTIME_DIR/docker.sock" is a relative path; it must not
+    # match a file of that name under the current directory.
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "$XDG_RUNTIME_DIR").mkdir()
+    (tmp_path / "$XDG_RUNTIME_DIR" / "docker.sock").touch()
+
+    assert not any(
+        "$XDG_RUNTIME_DIR" in str(path) for path in sbox.container_socket_paths()
+    )
+
+
+@BWRAP_ONLY
+def test_container_sockets_are_hidden_by_default(run_sbox, tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "docker.sock").touch()
+    r = run_sbox(
+        "--profile", "none", "bash",
+        extra_env={"XDG_RUNTIME_DIR": str(runtime), "DOCKER_HOST": "tcp://127.0.0.1:2375"},
+    )
+    assert r.returncode == 0
+    assert f"--ro-bind /dev/null {runtime.resolve()}/docker.sock" in r.stdout
+    # A TCP host cannot be covered by a mount; only the variable goes.
+    assert "--unsetenv DOCKER_HOST" in r.stdout
+    assert "--unsetenv CONTAINER_HOST" in r.stdout
+
+
+@BWRAP_ONLY
+def test_docker_flag_exposes_container_sockets(run_sbox, tmp_path):
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "docker.sock").touch()
+    r = run_sbox(
+        "--docker", "--profile", "none", "bash",
+        extra_env={"XDG_RUNTIME_DIR": str(runtime)},
+    )
+    assert r.returncode == 0
+    assert "/dev/null" not in r.stdout
+    assert "DOCKER_HOST" not in r.stdout
+    assert "CONTAINER_HOST" not in r.stdout
+
+
+@BWRAP_ONLY
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs real bubblewrap")
+@pytest.mark.parametrize("flags, reachable", [([], False), (["--docker"], True)])
+def test_container_socket_under_real_bwrap(sbox_path, tmp_path, flags, reachable):
+    # The socket sits under /tmp, itself a writable common mount, so this also
+    # checks that the mask lands on top of that bind rather than under it.
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+    probe = (
+        "import os, socket, sys; "
+        "print(os.environ.get('DOCKER_HOST')); "
+        "socket.socket(socket.AF_UNIX).connect(sys.argv[1])"
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="sbox-docker-") as socket_dir:
+        docker_socket = Path(socket_dir) / "docker.sock"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(docker_socket))
+            server.listen()
+            r = subprocess.run(
+                [sys.executable, str(sbox_path), *flags, "--profile", "none",
+                 sys.executable, "-c", probe, str(docker_socket)],
+                cwd=workspace,
+                env={**os.environ, "DOCKER_HOST": f"unix://{docker_socket}"},
+                capture_output=True, text=True,
+            )
+
+    if reachable:
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == f"unix://{docker_socket}"
+    else:
+        assert r.returncode != 0
+        assert "ConnectionRefusedError" in r.stderr
+        assert r.stdout.strip() == "None"
+
+
+def test_pass_through_names_docker_as_given(run_sbox):
+    r = run_sbox(
+        "--no-docker", "bash", extra_env={"SBOX": "1", "DANGER_SBOX_PASS_THROUGH": "1"},
+        confined=True,
+    )
+    assert "ignoring --no-docker:" in r.stderr
+
+
 # --- macOS Seatbelt ---------------------------------------------------------
 # These run the experimental backend rather than inspecting its dry-run output:
 # Seatbelt's matching and denial behavior are the property sbox is relying on.
@@ -650,6 +763,7 @@ def test_seatbelt_dry_run_prints_parameterized_policy(run_macos_sbox):
     assert "(allow file-write* (vnode-type CHARACTER-DEVICE))" in r.stdout
     assert "(deny file-read* (subpath (param \"SSH_DIR_" in r.stdout
     assert "(deny network-outbound (remote unix-socket (path-literal (param \"SSH_AUTH_SOCK_" in r.stdout
+    assert "-u SSH_AUTH_SOCK -u DOCKER_HOST -u CONTAINER_HOST" in r.stdout
     assert "com\\.apple\\.launchd" in r.stdout
     assert "(deny appleevent-send)" in r.stdout
     assert '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))' in r.stdout
@@ -775,11 +889,67 @@ def test_seatbelt_policy_denies_launchd_agent_without_the_variable(
 ):
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    cmd = sbox.build_seatbelt_command(tmp_path, "none", [], False, "sh", [])
+    cmd = sbox.build_seatbelt_command(tmp_path, "none", [], False, False, "sh", [])
     policy = cmd[cmd.index("-p") + 1]
 
     assert r'path-regex #"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$"' in policy
     assert not any(arg.startswith("SSH_AUTH_SOCK_") for arg in cmd)
+
+
+@pytest.mark.parametrize("expose_docker", [False, True])
+def test_seatbelt_policy_denies_container_sockets(
+    sbox, tmp_path, monkeypatch, expose_docker
+):
+    docker_socket = tmp_path / "docker.sock"
+    docker_socket.touch()
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{docker_socket}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cmd = sbox.build_seatbelt_command(
+        tmp_path, "none", [], False, expose_docker, "sh", []
+    )
+    policy = cmd[cmd.index("-p") + 1]
+    parameters = [arg for arg in cmd if arg.startswith("CONTAINER_SOCKET_")]
+
+    if expose_docker:
+        assert parameters == []
+        assert "CONTAINER_SOCKET_" not in policy
+    else:
+        assert any(arg.endswith(f"={docker_socket.resolve()}") for arg in parameters)
+        assert '(remote unix-socket (path-literal (param "CONTAINER_SOCKET_' in policy
+
+
+def test_seatbelt_unsets_container_host_variables(sbox):
+    assert sbox.seatbelt_unset_variables(True, False) == ["DOCKER_HOST", "CONTAINER_HOST"]
+    assert sbox.seatbelt_unset_variables(False, True) == ["SSH_AUTH_SOCK"]
+
+
+@MACOS_ONLY
+@pytest.mark.parametrize("flags, reachable", [([], False), (["--docker"], True)])
+def test_seatbelt_container_socket(run_macos_sbox, flags, reachable):
+    run, _, _, _ = run_macos_sbox
+    probe = (
+        "import os, socket, sys; "
+        "print(os.environ.get('DOCKER_HOST')); "
+        "socket.socket(socket.AF_UNIX).connect(sys.argv[1])"
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="sbox-docker-") as socket_dir:
+        docker_socket = Path(socket_dir) / "docker.sock"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(docker_socket))
+            server.listen()
+            r = run(
+                *flags, "--profile", "none",
+                sys.executable, "-c", probe, str(docker_socket),
+                extra_env={"DOCKER_HOST": f"unix://{docker_socket}"},
+            )
+
+    if reachable:
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.strip() == f"unix://{docker_socket}"
+    else:
+        assert r.returncode != 0
+        assert "Operation not permitted" in r.stderr
+        assert r.stdout.strip() == "None"
 
 
 @MACOS_ONLY

@@ -10,6 +10,7 @@ A lightweight sandbox wrapper using [bubblewrap](https://github.com/containers/b
 - A mount profile adds write access to one tool's config directories, picked automatically from the command being run or set with `--profile`
 - Tools that insist on writing outside the workspace get sandbox-private storage instead of your real state
 - Your SSH configuration is replaced with a directory holding nothing but a locked-down `ssh_config`, and the ssh-agent socket is hidden
+- Docker and Podman sockets are hidden, since creating a container is root on the host
 - Network access is preserved
 
 This README explains *what* sbox does and *why*. The authoritative *how* — which paths, which profiles, which arguments — lives in `sbox` itself, and is named here rather than copied, so the two can't drift apart. The lists below are illustrative.
@@ -32,6 +33,8 @@ On macOS, sbox uses Seatbelt through `/usr/bin/sandbox-exec` rather than bubblew
 Seatbelt has no bind mounts or namespaces. `REDIRECTS` therefore has no macOS equivalent: `~/.m2/repository` remains read-only and `mvn install` fails loudly instead of receiving sandbox-private Maven storage. `UV_TOOL_DIR` is still set as it is on Linux.
 
 With the default `--no-ssh`, Seatbelt denies reads below `~/.ssh` and unsets `SSH_AUTH_SOCK`. It also blocks connections to the agent socket itself: the one `SSH_AUTH_SOCK` names, and launchd's agent socket by pattern even when the variable is unset. Seatbelt can hide `~/.ssh/config` but cannot put the seeded `SSH_CONFIG` in its place, so sbox hands those directives to git as `ssh` options in `GIT_SSH_COMMAND`, with `/dev/null` standing in for every config and `known_hosts` file; nothing is written on the host. This reaches plain `ssh` only partly: without a terminal attached, as when an agent runs it, an unknown host fails immediately; an interactive shell inside sbox may instead ask whether to trust that host. `--ssh` opts out, and `--rw ~/.ssh` deliberately restores reads as well as writes.
+
+With the default `--no-docker`, the policy denies connections to each container engine socket that exists, by its resolved path, and `DOCKER_HOST` and `CONTAINER_HOST` are unset; see [Container engines](#container-engines). That covers Docker Desktop's socket, whether or not `/var/run/docker.sock` links to it. Colima, OrbStack and Podman's machine keep their sockets elsewhere and are not covered yet.
 
 As escape-hatch friction, the policy denies `appleevent-send` and `mach-lookup` for global name `com.apple.coreservices.launchservicesd`: `launchctl submit` and `launchctl bootstrap gui/<uid>` can run commands outside the sandbox when invoked unsandboxed, but both fail under the full policy. Those denies are not a containment guarantee.
 
@@ -65,6 +68,7 @@ An explicit `--` still works as a hard separator if a command name would otherwi
 | `--profile NAME` | Select the mount profile (see below) |
 | `--rw PATH` | Add an extra read-write mount (repeatable) |
 | `--ssh` / `--no-ssh` | Expose the real `~/.ssh` and ssh-agent (default: `--no-ssh`, an empty directory) |
+| `--docker` / `--no-docker` | Expose Docker and Podman sockets (default: `--no-docker`, hidden) |
 | `--dry-run` | Print the backend command and policy without running it |
 
 ### Workspace detection
@@ -168,6 +172,28 @@ Two limitations:
 
 `--dry-run` prints a `--ro-bind-data` referring to a file descriptor (`SSH_CONFIG_FD`) that sbox opens just before it execs `bwrap`. That command isn't runnable as pasted without redirecting the descriptor yourself; `--dry-run` says which one on stderr.
 
+### Container engines
+
+A container engine's API socket is a way out of any sandbox that can reach it. Through a rootful Docker or Podman socket, a sandboxed tool can start a privileged container, or one that bind-mounts `/`, and so is root on the host. A rootless engine stops short of root, but can still run a container that mounts your home read-write, which undoes the read-only root. So by default sbox hides the sockets listed in `CONTAINER_SOCKETS` — the standard rootful and rootless Docker and Podman locations, and Docker Desktop's — plus any `unix://` socket that `DOCKER_HOST` or `CONTAINER_HOST` names, and unsets both variables.
+
+On Linux each socket that exists is covered by a read-only bind of `/dev/null`; a socket is not a directory, so it cannot take a `tmpfs` the way `~/.ssh` does. The sandbox cannot unlink a mount point, and `--unshare-all` gives it its own PID namespace, so it cannot reach the socket through another process's `/proc/<pid>/root` either. Paths are resolved first, so `/var/run/docker.sock` and `/run/docker.sock` are one mount where `/var/run` links to `/run`. A connection attempt fails with "connection refused", and `docker` reports that it cannot connect to the daemon.
+
+As with `SSH_AUTH_SOCK`, unsetting the variables is tidying, not protection: a socket left in place would still accept a connection from anything that knows its path.
+
+Use `--docker` for a run that needs the engine:
+
+```sh
+sbox --docker --profile none docker compose up
+```
+
+`--rw` is applied after the mask, so `--rw /run/docker.sock` also puts that one socket back.
+
+Not covered:
+
+- A TCP `DOCKER_HOST` or `CONTAINER_HOST`. The network is shared, so no mount can block it; only the variable is unset.
+- Docker contexts (`~/.docker/contexts`) and Podman connections that point at a socket outside the list.
+- Engines with sockets in other places, such as Colima, OrbStack, or Podman's machine on macOS.
+
 ### Command arguments
 
 Because sbox already provides the sandbox, it tells the inner tool not to run its own. For recognized commands it injects a default argument ahead of your own — `claude` gets `--permission-mode bypassPermissions`, for instance. `COMMAND_ARGS` is the full mapping.
@@ -204,6 +230,9 @@ sbox --workspace ~/projects/myapp --profile none make test
 # Expose the real ~/.ssh and ssh-agent (e.g. to allow git push)
 sbox --ssh --profile none git push
 
+# Expose Docker and Podman sockets
+sbox --docker --profile none docker ps
+
 # Add an extra read-write mount
 sbox --rw ~/.cargo --profile none cargo build
 
@@ -238,9 +267,9 @@ to restore nesting.
 
 Pass-through preserves command argument injection, the current directory, and
 the environment. It skips backend checks, workspace detection, and profile
-resolution; `--workspace`, `--profile`, `--rw`, and `--ssh`/`--no-ssh` have no
-effect on the existing sandbox, and any of them given is named on stderr as
-ignored. Choose the outer session's access accordingly. `--dry-run` prints only
+resolution; `--workspace`, `--profile`, `--rw`, `--ssh`/`--no-ssh`, and
+`--docker`/`--no-docker` have no effect on the existing sandbox, and any of them
+given is named on stderr as ignored. Choose the outer session's access accordingly. `--dry-run` prints only
 the command that would run, including injected arguments. A diagnostic on stderr
 announces pass-through.
 

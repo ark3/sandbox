@@ -79,6 +79,21 @@ Host *
 # number keeps --dry-run output stable and quotable.
 SSH_CONFIG_FD = 21
 
+# Container engine sockets hidden unless --docker is given, along with any
+# unix:// socket the host variables name; the variables are then unset. The
+# threat model and what this does not cover are in the README's "Container
+# engines" section. One list serves both backends: a path that does not exist
+# on this host is skipped.
+CONTAINER_SOCKETS = [
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "$XDG_RUNTIME_DIR/docker.sock",
+    "/run/podman/podman.sock",
+    "$XDG_RUNTIME_DIR/podman/podman.sock",
+    "~/.docker/run/docker.sock",
+]
+CONTAINER_HOST_VARS = ["DOCKER_HOST", "CONTAINER_HOST"]
+
 # Named sets of extra read-write mounts, selected by --profile or auto-detected
 # from the command's basename. A profile decides only what is writable -- not
 # what runs, and not which arguments get injected (see COMMAND_ARGS below).
@@ -343,6 +358,28 @@ def expand_and_validate_path(path_str: str) -> Path | None:
     return path if path.exists() else None
 
 
+def container_socket_paths() -> list[Path]:
+    """The container engine sockets present on this host, resolved and deduplicated.
+
+    Resolved because both backends need the real path: a bind lands on what a
+    symlink points at, and Seatbelt compares rules after following symlinks.
+    That also collapses /var/run/docker.sock onto /run/docker.sock where
+    /var/run is a link to /run. A spec whose variable is unset stays relative
+    after expansion and is skipped.
+    """
+    specs = list(CONTAINER_SOCKETS)
+    for name in CONTAINER_HOST_VARS:
+        value = os.environ.get(name, "")
+        if value.startswith("unix://"):
+            specs.append(value.removeprefix("unix://"))
+    paths = []
+    for spec in specs:
+        path = expand_and_validate_path(spec)
+        if path and path.is_absolute():
+            paths.append(path.resolve())
+    return list(dict.fromkeys(paths))
+
+
 def resolve_mount_paths(path_specs: list[str], warning_kind: str) -> list[Path]:
     """Resolve existing configured mount paths, preserving their declared order."""
     paths = []
@@ -373,6 +410,7 @@ def build_bwrap_command(
     profile: str,
     rw_paths: list[str],
     expose_ssh: bool,
+    expose_docker: bool,
     work_dir: Path,
     command: str,
     args: list[str],
@@ -429,6 +467,16 @@ def build_bwrap_command(
             )
         cmd.extend(["--unsetenv", "SSH_AUTH_SOCK"])
 
+    # Container engine sockets. After the common mounts, so a socket under
+    # /tmp stays covered, and before --rw, so an explicit mount still wins. A
+    # socket cannot take a tmpfs -- it is not a directory -- but /dev/null can
+    # be bound over it, and the sandbox cannot unlink a mount point.
+    if not expose_docker:
+        for path in container_socket_paths():
+            cmd.extend(["--ro-bind", "/dev/null", str(path)])
+        for name in CONTAINER_HOST_VARS:
+            cmd.extend(["--unsetenv", name])
+
     # Ad-hoc read-write mounts
     for path in resolve_rw_paths(rw_paths):
         cmd.extend(["--bind", str(path), str(path)])
@@ -464,6 +512,7 @@ def build_seatbelt_command(
     profile: str,
     rw_paths: list[str],
     expose_ssh: bool,
+    expose_docker: bool,
     command: str,
     args: list[str],
 ) -> list[str]:
@@ -522,6 +571,14 @@ def build_seatbelt_command(
                 f' (path-literal (param "{socket_name}"))))'
             )
 
+    if not expose_docker:
+        for path in container_socket_paths():
+            socket_name = add_path_parameter("CONTAINER_SOCKET", path)
+            policy.append(
+                "(deny network-outbound (remote unix-socket"
+                f' (path-literal (param "{socket_name}"))))'
+            )
+
     # Escape-hatch friction, not a containment guarantee. launchctl submit and
     # bootstrap fail under this policy as a whole, but which rule stops them was
     # never isolated; see the README's macOS section.
@@ -548,7 +605,7 @@ def build_seatbelt_command(
 
 
 def seatbelt_environment(expose_ssh: bool) -> dict[str, str]:
-    """Variables sbox sets for the command; SSH_AUTH_SOCK is unset separately."""
+    """Variables sbox sets for the command; seatbelt_unset_variables are separate."""
     environment = {
         "SBOX": "1",
         "UV_TOOL_DIR": str(Path(os.path.expanduser("~/.cache/agent-uv-tools")).resolve()),
@@ -558,13 +615,21 @@ def seatbelt_environment(expose_ssh: bool) -> dict[str, str]:
     return environment
 
 
+def seatbelt_unset_variables(expose_ssh: bool, expose_docker: bool) -> list[str]:
+    """Variables removed from the command's environment, as bwrap's --unsetenv does."""
+    unset = [] if expose_ssh else ["SSH_AUTH_SOCK"]
+    if not expose_docker:
+        unset.extend(CONTAINER_HOST_VARS)
+    return unset
+
+
 def seatbelt_shell_command(
-    command: list[str], environment: dict[str, str], unset_ssh_auth_sock: bool
+    command: list[str], environment: dict[str, str], unset: list[str]
 ) -> list[str]:
     """Make --dry-run's environment visible and directly reproducible in a shell."""
     shell_command = ["/usr/bin/env"]
-    if unset_ssh_auth_sock:
-        shell_command.extend(["-u", "SSH_AUTH_SOCK"])
+    for name in unset:
+        shell_command.extend(["-u", name])
     shell_command.extend(f"{name}={value}" for name, value in environment.items())
     return shell_command + command
 
@@ -586,6 +651,7 @@ def run_directly(
             ("--profile", args.profile is not None),
             ("--rw", bool(args.rw)),
             ("--ssh" if args.ssh else "--no-ssh", args.ssh is not None),
+            ("--docker" if args.docker else "--no-docker", args.docker is not None),
         ]
         if given
     ]
@@ -628,6 +694,7 @@ Examples:
   sbox --profile codex bash                # Codex's mounts, plain shell, no injection
   sbox --workspace /path bash              # Explicit workspace
   sbox --ssh --profile none git push       # Expose the real ~/.ssh and agent
+  sbox --docker --profile none docker ps   # Expose Docker and Podman sockets
   sbox --rw ~/.cargo --profile none build  # Additional read-write mount
   sbox -- --weird-command                  # `--` still works as a hard separator
         """,
@@ -662,6 +729,13 @@ Examples:
         # None, not False, so pass-through can tell --no-ssh from no flag.
         default=None,
         help="Expose the real ~/.ssh and ssh-agent (default: an empty directory)",
+    )
+    parser.add_argument(
+        "--docker",
+        action=argparse.BooleanOptionalAction,
+        # None, not False, so pass-through can tell --no-docker from no flag.
+        default=None,
+        help="Expose container engine sockets, Docker and Podman (default: hidden)",
     )
     parser.add_argument(
         "--dry-run",
@@ -709,8 +783,10 @@ Examples:
             f"sbox: not passing through: no sandbox refused a write to {home}",
             file=sys.stderr,
         )
-    # Past pass-through, an absent --ssh means the default: not exposed.
+    # Past pass-through, an absent --ssh or --docker means the default: not
+    # exposed.
     args.ssh = bool(args.ssh)
+    args.docker = bool(args.docker)
 
     is_macos = sys.platform == "darwin"
     if is_macos:
@@ -724,23 +800,25 @@ Examples:
 
     if is_macos:
         sandbox_cmd = build_seatbelt_command(
-            workspace, profile, args.rw, args.ssh, command, command_args
+            workspace, profile, args.rw, args.ssh, args.docker, command, command_args
         )
         overrides = seatbelt_environment(args.ssh)
+        unset = seatbelt_unset_variables(args.ssh, args.docker)
 
         if args.dry_run:
-            shell_cmd = seatbelt_shell_command(sandbox_cmd, overrides, not args.ssh)
+            shell_cmd = seatbelt_shell_command(sandbox_cmd, overrides, unset)
             print(shlex.join(shell_cmd))
             return 0
 
         # macOS has no bind mounts, so there are no redirect directories to
         # create: this backend writes nothing on the host.
         environment = {**os.environ, **overrides}
-        if not args.ssh:
-            environment.pop("SSH_AUTH_SOCK", None)
+        for name in unset:
+            environment.pop(name, None)
     else:
         sandbox_cmd = build_bwrap_command(
-            workspace, profile, args.rw, args.ssh, work_dir, command, command_args
+            workspace, profile, args.rw, args.ssh, args.docker, work_dir,
+            command, command_args,
         )
         environment = dict(os.environ)
 
