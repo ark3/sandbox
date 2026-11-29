@@ -352,10 +352,17 @@ def open_ssh_config_fd():
 
 
 def expand_and_validate_path(path_str: str) -> Path | None:
-    """Expand ~ and env vars, return Path if exists, None otherwise."""
+    """Expand ~ and env vars, return Path if exists, None otherwise.
+
+    A path that cannot be stat'ed counts as absent. os.path.exists, unlike
+    Path.exists before Python 3.12, returns False rather than raising when a
+    parent directory denies search -- as root-only /run/podman does for
+    /run/podman/podman.sock. A process that cannot reach a path cannot use it
+    either, so there is nothing to mount or mask there.
+    """
     expanded = os.path.expanduser(os.path.expandvars(path_str))
     path = Path(expanded)
-    return path if path.exists() else None
+    return path if os.path.exists(path) else None
 
 
 def container_socket_paths() -> list[Path]:
