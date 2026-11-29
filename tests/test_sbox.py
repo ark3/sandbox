@@ -624,6 +624,27 @@ def test_container_socket_with_unset_variable_is_skipped(sbox, tmp_path, monkeyp
     )
 
 
+def test_unreachable_container_socket_is_skipped(sbox, tmp_path, monkeypatch):
+    # A rootful Podman keeps its socket in root-only /run/podman, so stat'ing
+    # it as a user fails with EACCES, not ENOENT. Python 3.11's Path.exists
+    # raises on that; sbox must skip the socket instead, as the user's sandbox
+    # could not reach it either.
+    unreachable = tmp_path / "podman" / "podman.sock"
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if Path(path) == unreachable:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(sbox, "CONTAINER_SOCKETS", [str(unreachable)])
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("CONTAINER_HOST", raising=False)
+
+    assert sbox.container_socket_paths() == []
+
+
 @BWRAP_ONLY
 def test_container_sockets_are_hidden_by_default(run_sbox, tmp_path):
     runtime = tmp_path / "runtime"
